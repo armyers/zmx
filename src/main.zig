@@ -2670,22 +2670,30 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
             const revents = poll_fds.items[i + 3].revents;
 
             if (revents & posix.POLL.IN != 0) {
-                const n = client.read_buf.read(client.socket_fd) catch |err| {
-                    if (err == error.WouldBlock) continue;
-                    std.log.debug(
-                        "client read err={s} fd={d}",
-                        .{ @errorName(err), client.socket_fd },
-                    );
-                    const last = daemon.closeClient(client, i, false);
-                    if (last) break :daemon_loop;
-                    continue;
-                };
-
-                if (n == 0) {
-                    // Client closed connection
-                    const last = daemon.closeClient(client, i, false);
-                    if (last) break :daemon_loop;
-                    continue;
+                // Drain everything readable in this wakeup before dispatching.
+                // A short-lived sender (e.g. `zmx print`) writes its whole
+                // message then immediately closes, so poll returns POLLIN and
+                // POLLHUP together; reading a single 4096-byte chunk here would
+                // leave the rest of a larger message unread, and the POLLHUP
+                // branch below would close the client and discard it. Loop until
+                // the socket would block (all buffered bytes consumed) or the
+                // peer hits EOF, so a message of any size assembles.
+                var at_eof = false;
+                drain: while (true) {
+                    const n = client.read_buf.read(client.socket_fd) catch |err| {
+                        if (err == error.WouldBlock) break :drain;
+                        std.log.debug(
+                            "client read err={s} fd={d}",
+                            .{ @errorName(err), client.socket_fd },
+                        );
+                        const last = daemon.closeClient(client, i, false);
+                        if (last) break :daemon_loop;
+                        continue :clients_loop;
+                    };
+                    if (n == 0) {
+                        at_eof = true;
+                        break :drain;
+                    }
                 }
 
                 while (client.read_buf.next()) |msg| {
@@ -2716,6 +2724,14 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
                             .{@intFromEnum(msg.header.tag)},
                         ),
                     }
+                }
+
+                if (at_eof) {
+                    // Peer closed; we've now drained and dispatched everything
+                    // it sent (incl. messages larger than one read chunk).
+                    const last = daemon.closeClient(client, i, false);
+                    if (last) break :daemon_loop;
+                    continue :clients_loop;
                 }
             }
 
