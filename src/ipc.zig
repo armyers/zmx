@@ -38,14 +38,19 @@ pub const Header = packed struct {
 pub const Resize = packed struct {
     rows: u16,
     cols: u16,
+    // Pixel dimensions of the window, forwarded so the session pty reports them
+    // via TIOCGWINSZ. Programs that need pixel size (e.g. `kitten icat`) fail
+    // without them; cell-based tools ignore them. 0 when the client can't report.
+    xpixel: u16,
+    ypixel: u16,
 };
 
 pub fn getTerminalSize(fd: i32) Resize {
     var ws: cross.c.struct_winsize = undefined;
     if (cross.c.ioctl(fd, cross.c.TIOCGWINSZ, &ws) == 0 and ws.ws_row > 0 and ws.ws_col > 0) {
-        return .{ .rows = ws.ws_row, .cols = ws.ws_col };
+        return .{ .rows = ws.ws_row, .cols = ws.ws_col, .xpixel = ws.ws_xpixel, .ypixel = ws.ws_ypixel };
     }
-    return .{ .rows = 24, .cols = 160 };
+    return .{ .rows = 24, .cols = 160, .xpixel = 0, .ypixel = 0 };
 }
 
 pub const MAX_CMD_LEN = 256;
